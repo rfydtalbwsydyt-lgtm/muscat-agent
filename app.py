@@ -1,5 +1,5 @@
-import os, re, json, random, sqlite3, datetime
-from flask import Flask, request, jsonify, Response
+import os, re, json, random, sqlite3, datetime, hmac, hashlib
+from flask import Flask, request, jsonify, Response, session
 
 # بيانات تجريبية — استبدلها بمستندات رسمية من بلدية مسقط قبل أي استخدام فعلي.
 CATEGORIES = {
@@ -66,7 +66,29 @@ def _db():
         location TEXT, contact TEXT, status TEXT, created TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS updates(
         ref TEXT, ts TEXT, note TEXT)""")
+    c.execute("CREATE TABLE IF NOT EXISTS users(uid TEXT PRIMARY KEY, created TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS owners(ref TEXT PRIMARY KEY, uid TEXT)")
     return c
+
+# ---- تسجيل دخول تجريبي: لا يُحفظ الرقم المدني، بل بصمة مشفرة (HMAC) منه فقط ----
+SECRET = os.environ.get("SECRET_KEY", "demo-secret-change-me")
+
+def uid_of(civil_id):
+    return hmac.new(SECRET.encode(), civil_id.encode(), hashlib.sha256).hexdigest()[:32]
+
+def set_owner(ref, uid):
+    with _db() as c:
+        c.execute("INSERT OR REPLACE INTO owners VALUES(?,?)", (ref, uid))
+
+def can_see(ref, uid):
+    with _db() as c:
+        row = c.execute("SELECT uid FROM owners WHERE ref=?", (ref.strip().upper(),)).fetchone()
+    return row is None or row["uid"] == uid
+
+def my_reports(uid):
+    with _db() as c:
+        rows = c.execute("SELECT r.* FROM reports r JOIN owners o ON o.ref = r.ref WHERE o.uid=? ORDER BY r.created DESC", (uid,)).fetchall()
+    return [dict(r) for r in rows]
 
 # لوائح واشتراطات تجريبية — ليست نصوصًا رسمية؛ استبدلها بالمستندات الرسمية للبلدية.
 REGS = [
@@ -250,7 +272,20 @@ try:
 except Exception:
     pass
 
-def agent_chat(history, lang="ar", max_steps=8):
+def _run(name, args, uid):
+    if name == "track_report" and uid and not can_see(str(args.get("ref", "")), uid):
+        return json.dumps({"error": "لا يوجد بلاغ بهذا الرقم"}, ensure_ascii=False)
+    out = run_tool(name, args)
+    if name == "open_report" and uid:
+        try:
+            ref = json.loads(out).get("ref")
+            if ref:
+                set_owner(ref, uid)
+        except Exception:
+            pass
+    return out
+
+def agent_chat(history, lang="ar", uid=None, max_steps=8):
     """history: قائمة {role, content(text)}. تُرجع (الرد النصي)."""
     client = get_client()
     msgs = [dict(m) for m in history]
@@ -259,7 +294,7 @@ def agent_chat(history, lang="ar", max_steps=8):
         if r.stop_reason != "tool_use":
             return "".join(b.text for b in r.content if b.type == "text")
         msgs.append({"role": "assistant", "content": r.content})
-        results = [{"type": "tool_result", "tool_use_id": b.id, "content": run_tool(b.name, b.input)}
+        results = [{"type": "tool_result", "tool_use_id": b.id, "content": _run(b.name, b.input, uid)}
                    for b in r.content if b.type == "tool_use"]
         msgs.append({"role": "user", "content": results})
     return "تعذّر إكمال الطلب، حاول مرة أخرى."
@@ -284,13 +319,17 @@ input,select,textarea{width:100%;padding:10px;margin:6px 0 12px;border:1px solid
 .out{margin-top:12px;padding:10px;border-radius:8px;background:var(--bg);white-space:pre-wrap}.warn{color:var(--r);font-weight:700}
 #row{display:flex;gap:8px}#row input{margin:0}
 .reg{border:1px solid var(--b);border-radius:8px;padding:10px;margin:8px 0}.reg b{display:block;margin-bottom:2px}
+.box{background:var(--c);border:1px solid var(--b);border-radius:12px;padding:14px}#lg{display:none}body:not(.auth) #lg{display:block}body:not(.auth) nav,body:not(.auth) section{display:none!important}#lout{display:none;padding:4px 12px;font-size:13px;margin:6px 0}body.auth #lout{display:inline-block}
 </style></head><body><main>
 <h1>وكيل خدمات بلدية مسقط</h1><div class="tag">نسخة تجريبية — الاشتراطات والرسوم بيانات تجريبية وليست رسمية. للطوارئ: 9999 · <a href="/en" style="color:inherit">English</a></div>
+<button class="go" id="lout">خروج</button>
+<div id="lg" class="box"><h2 style="margin:0 0 8px;font-size:18px">تسجيل الدخول</h2><div class="tag">نسخة تجريبية: لا يُتحقق من الرقم المدني. استخدم رقمًا وهميًا ولا تُدخل رقمك الحقيقي. لا يُحفظ الرقم نفسه، بل بصمة مشفرة منه فقط.</div><label>الرقم المدني</label><input id="cid" inputmode="numeric" dir="ltr" autocomplete="off" placeholder="12345678"><div class="warn" id="lerr"></div><button class="go" id="lgo">دخول</button></div>
 <nav id="nav"></nav>
 
 <section id="chat"><div id="log"></div><div id="row"><input id="q" placeholder="اكتب مشكلتك أو سؤالك…"><button class="go" id="send">إرسال</button></div></section>
 
 <section id="regs"><div class="tag">بيانات تجريبية وليست لوائح رسمية</div><input id="rq" placeholder="ابحث عن لائحة أو اشتراط…"><div id="rl"></div></section>
+<section id="mine"><div id="ml"></div></section>
 <section id="field"><label>وصف المشكلة</label><textarea id="fd" rows="3"></textarea>
 <label>الموقع</label><input id="fl"><label>رقم للتواصل (اختياري)</label><input id="fc">
 <button class="go" id="fs">فتح البلاغ</button><div class="out" id="fo" hidden></div></section>
@@ -306,7 +345,7 @@ input,select,textarea{width:100%;padding:10px;margin:6px 0 12px;border:1px solid
 </main>
 <script>
 const LANG="ar";const $=id=>document.getElementById(id),post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...b,lang:LANG})}).then(r=>r.json());
-const tabs=[['chat','المحادثة'],['regs','اللوائح والاشتراطات'],['field','بلاغ ميداني'],['fee','حاسبة الرسوم'],['track','متابعة بلاغ']];
+const tabs=[['chat','المحادثة'],['regs','اللوائح والاشتراطات'],['field','بلاغ ميداني'],['fee','حاسبة الرسوم'],['track','متابعة بلاغ'],['mine','بلاغاتي']];
 tabs.forEach(([id,n],i)=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>show(id);b.dataset.id=id;$('nav').append(b)});
 function show(id){tabs.forEach(([t])=>$(t).classList.toggle('on',t===id));[...$('nav').children].forEach(b=>b.classList.toggle('on',b.dataset.id===id))}
 show('chat');
@@ -327,6 +366,17 @@ let rt;async function loadRegs(){const r=await post('/api/regs',{query:$('rq').v
  if(!r.results.length){box.textContent=LANG==='en'?'No matching regulations.':'لا توجد نتائج مطابقة.';return}
  r.results.forEach(x=>{const d=document.createElement('div');d.className='reg';const t=document.createElement('b');t.textContent=x.title;const c=document.createElement('div');c.className='tag';c.textContent=x.category;const p=document.createElement('div');p.textContent=x.text;d.append(t,c,p);box.append(d)})}
 $('rq').oninput=()=>{clearTimeout(rt);rt=setTimeout(loadRegs,250)};loadRegs();
+
+function setAuth(on){document.body.classList.toggle('auth',on)}
+async function checkMe(){try{const r=await post('/api/me',{});setAuth(!!r.logged_in)}catch(e){setAuth(false)}}
+$('lgo').onclick=async()=>{const r=await post('/api/login',{civil_id:$('cid').value});if(r.error){$('lerr').textContent=r.error;return}$('lerr').textContent='';$('cid').value='';setAuth(true)};
+$('cid').onkeydown=e=>{if(e.key==='Enter')$('lgo').onclick()};
+$('lout').onclick=async()=>{await post('/api/logout',{});location.reload()};
+async function loadMine(){const r=await post('/api/mine',{}),box=$('ml');box.textContent='';
+ if(!r.results||!r.results.length){box.textContent=LANG==='en'?'You have no reports yet.':'لا توجد بلاغات لديك بعد.';return}
+ r.results.forEach(x=>{const d=document.createElement('div');d.className='reg';const t=document.createElement('b');t.textContent=x.ref+' — '+x.category;const c=document.createElement('div');c.className='tag';c.textContent=x.department+' · '+x.status+' · '+x.created;const p=document.createElement('div');p.textContent=x.location;d.append(t,c,p);box.append(d)})}
+const _show=show;show=function(id){_show(id);if(id==='mine')loadMine()};
+checkMe();
 </script></body></html>
 '''
 
@@ -350,13 +400,17 @@ input,select,textarea{width:100%;padding:10px;margin:6px 0 12px;border:1px solid
 .out{margin-top:12px;padding:10px;border-radius:8px;background:var(--bg);white-space:pre-wrap}.warn{color:var(--r);font-weight:700}
 #row{display:flex;gap:8px}#row input{margin:0}
 .reg{border:1px solid var(--b);border-radius:8px;padding:10px;margin:8px 0}.reg b{display:block;margin-bottom:2px}
+.box{background:var(--c);border:1px solid var(--b);border-radius:12px;padding:14px}#lg{display:none}body:not(.auth) #lg{display:block}body:not(.auth) nav,body:not(.auth) section{display:none!important}#lout{display:none;padding:4px 12px;font-size:13px;margin:6px 0}body.auth #lout{display:inline-block}
 </style></head><body><main>
 <h1>Muscat Municipality Services Agent</h1><div class="tag">Demo version — requirements and fees are sample data, not official. Emergencies: 9999 · <a href="/" style="color:inherit">العربية</a></div>
+<button class="go" id="lout">Log out</button>
+<div id="lg" class="box"><h2 style="margin:0 0 8px;font-size:18px">Log in</h2><div class="tag">Demo version: the civil number is not verified. Use a fake number and do not enter your real one. The number itself is not stored, only an encrypted fingerprint of it.</div><label>Civil number</label><input id="cid" inputmode="numeric" dir="ltr" autocomplete="off" placeholder="12345678"><div class="warn" id="lerr"></div><button class="go" id="lgo">Log in</button></div>
 <nav id="nav"></nav>
 
 <section id="chat"><div id="log"></div><div id="row"><input id="q" placeholder="Describe your problem or ask a question…"><button class="go" id="send">Send</button></div></section>
 
 <section id="regs"><div class="tag">Sample data, not official regulations</div><input id="rq" placeholder="Search for a regulation or requirement…"><div id="rl"></div></section>
+<section id="mine"><div id="ml"></div></section>
 <section id="field"><label>Problem description</label><textarea id="fd" rows="3"></textarea>
 <label>Location</label><input id="fl"><label>Contact number (optional)</label><input id="fc">
 <button class="go" id="fs">Open report</button><div class="out" id="fo" hidden></div></section>
@@ -372,7 +426,7 @@ input,select,textarea{width:100%;padding:10px;margin:6px 0 12px;border:1px solid
 </main>
 <script>
 const LANG="en";const $=id=>document.getElementById(id),post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...b,lang:LANG})}).then(r=>r.json());
-const tabs=[['chat','Chat'],['regs','Regulations'],['field','Field report'],['fee','Fee calculator'],['track','Track report']];
+const tabs=[['chat','Chat'],['regs','Regulations'],['field','Field report'],['fee','Fee calculator'],['track','Track report'],['mine','My reports']];
 tabs.forEach(([id,n],i)=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>show(id);b.dataset.id=id;$('nav').append(b)});
 function show(id){tabs.forEach(([t])=>$(t).classList.toggle('on',t===id));[...$('nav').children].forEach(b=>b.classList.toggle('on',b.dataset.id===id))}
 show('chat');
@@ -393,10 +447,23 @@ let rt;async function loadRegs(){const r=await post('/api/regs',{query:$('rq').v
  if(!r.results.length){box.textContent=LANG==='en'?'No matching regulations.':'لا توجد نتائج مطابقة.';return}
  r.results.forEach(x=>{const d=document.createElement('div');d.className='reg';const t=document.createElement('b');t.textContent=x.title;const c=document.createElement('div');c.className='tag';c.textContent=x.category;const p=document.createElement('div');p.textContent=x.text;d.append(t,c,p);box.append(d)})}
 $('rq').oninput=()=>{clearTimeout(rt);rt=setTimeout(loadRegs,250)};loadRegs();
+
+function setAuth(on){document.body.classList.toggle('auth',on)}
+async function checkMe(){try{const r=await post('/api/me',{});setAuth(!!r.logged_in)}catch(e){setAuth(false)}}
+$('lgo').onclick=async()=>{const r=await post('/api/login',{civil_id:$('cid').value});if(r.error){$('lerr').textContent=r.error;return}$('lerr').textContent='';$('cid').value='';setAuth(true)};
+$('cid').onkeydown=e=>{if(e.key==='Enter')$('lgo').onclick()};
+$('lout').onclick=async()=>{await post('/api/logout',{});location.reload()};
+async function loadMine(){const r=await post('/api/mine',{}),box=$('ml');box.textContent='';
+ if(!r.results||!r.results.length){box.textContent=LANG==='en'?'You have no reports yet.':'لا توجد بلاغات لديك بعد.';return}
+ r.results.forEach(x=>{const d=document.createElement('div');d.className='reg';const t=document.createElement('b');t.textContent=x.ref+' — '+x.category;const c=document.createElement('div');c.className='tag';c.textContent=x.department+' · '+x.status+' · '+x.created;const p=document.createElement('div');p.textContent=x.location;d.append(t,c,p);box.append(d)})}
+const _show=show;show=function(id){_show(id);if(id==='mine')loadMine()};
+checkMe();
 </script></body></html>
 '''
 
 app = Flask(__name__)
+app.secret_key = SECRET
+app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")))
 
 @app.get("/")
 def index():
@@ -425,13 +492,42 @@ def L(j):
 def T(lang, ar, en):
     return en if lang == "en" else ar
 
+def need_login(lang):
+    msg = T(lang, "سجّل الدخول أولًا.", "Please log in first.")
+    return jsonify(error=msg, reply=msg, auth=False), 401
+
 FEES_EN = {"building_permit": "Building permit", "shop_license": "Shop license", "signboard": "Signboard", "demolition": "Demolition permit"}
 STATUS_EN = {"تم الاستلام": "Received", "تم استلام البلاغ": "Report received"}
+
+@app.post("/api/login")
+def login():
+    j = request.json or {}
+    lang = L(j)
+    cid = str(j.get("civil_id", "")).strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    if not re.fullmatch(r"[0-9]{6,12}", cid):
+        return jsonify(error=T(lang, "أدخل أرقامًا فقط (من 6 إلى 12 رقمًا).", "Enter digits only (6 to 12 digits)."))
+    uid = uid_of(cid)
+    with _db() as c:
+        c.execute("INSERT OR IGNORE INTO users VALUES(?,?)", (uid, datetime.datetime.now().isoformat(timespec="seconds")))
+    session["uid"] = uid
+    return jsonify(ok=True)
+
+@app.post("/api/logout")
+def logout():
+    session.clear()
+    return jsonify(ok=True)
+
+@app.post("/api/me")
+def me():
+    return jsonify(logged_in=bool(session.get("uid")))
 
 @app.post("/api/chat")
 def chat():
     j = request.json or {}
     lang = L(j)
+    uid = session.get("uid")
+    if not uid:
+        return need_login(lang)
     if not os.environ.get("ANTHROPIC_API_KEY"):
         return jsonify(reply=T(lang, "مفتاح ANTHROPIC_API_KEY غير مضبوط. الحاسبة والنموذج والمتابعة تعمل بدونه.",
                                "ANTHROPIC_API_KEY is not set. The calculator, report form and tracking work without it."))
@@ -442,7 +538,7 @@ def chat():
     hist = [{"role": m["role"], "content": str(m["content"])[:1000]}
             for m in j.get("history", [])[-20:] if m.get("role") in ("user", "assistant")]
     try:
-        return jsonify(reply=agent_chat(hist, lang))
+        return jsonify(reply=agent_chat(hist, lang, uid))
     except Exception as e:
         return jsonify(reply=T(lang, "حدث خطأ: %s", "An error occurred: %s") % e), 500
 
@@ -450,10 +546,15 @@ def chat():
 def report():
     j = request.json or {}
     lang = L(j)
+    uid = session.get("uid")
+    if not uid:
+        return need_login(lang)
     c = classify_issue(j.get("description", ""), lang)
     res = open_report(c["category"], c["urgency"], j.get("description", ""), j.get("location", ""), j.get("contact", ""))
     if "error" in res:
         res["error"] = T(lang, res["error"], "Location is required")
+    else:
+        set_owner(res["ref"], uid)
     return jsonify(**res, safety_risk=c["safety_risk"], category_name=c["category_name"],
                    department=T(lang, res.get("department_ar", ""), res.get("department_en", "")))
 
@@ -473,7 +574,11 @@ def fee():
 def track():
     j = request.json or {}
     lang = L(j)
-    r = track_report(j.get("ref", ""))
+    uid = session.get("uid")
+    if not uid:
+        return need_login(lang)
+    ref = j.get("ref", "")
+    r = track_report(ref) if can_see(ref, uid) else {"error": "لا يوجد بلاغ بهذا الرقم"}
     if lang == "en":
         if "error" in r:
             r["error"] = "No report found with this number (the free server may reset saved reports)."
@@ -483,6 +588,24 @@ def track():
     if "error" not in r:
         r["department"] = T(lang, r["department_ar"], r["department_en"])
     return jsonify(r)
+
+@app.post("/api/mine")
+def mine():
+    j = request.json or {}
+    lang = L(j)
+    uid = session.get("uid")
+    if not uid:
+        return need_login(lang)
+    out = []
+    for r in my_reports(uid):
+        cat = r["category"]
+        d = DEPTS.get(cat, DEPTS["other"])
+        out.append(dict(ref=r["ref"],
+                        category=CAT_EN.get(cat, CAT_EN["other"]) if lang == "en" else CATEGORIES.get(cat, ("أخرى",))[0],
+                        department=T(lang, d[0], d[1]),
+                        status=STATUS_EN.get(r["status"], r["status"]) if lang == "en" else r["status"],
+                        location=r["location"], created=(r["created"] or "")[:16].replace("T", " ")))
+    return jsonify(results=out)
 
 @app.post("/api/regs")
 def regs():
