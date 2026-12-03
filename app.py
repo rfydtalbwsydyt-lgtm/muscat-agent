@@ -12,6 +12,13 @@ CATEGORIES = {
 }
 CAT_EN = {"roads": "Roads & sidewalks", "lighting": "Lighting", "waste": "Waste & cleanliness",
           "water": "Water & drainage", "pests": "Public health & pests", "building": "Building violations", "other": "Other"}
+DEPTS = {"roads": ("إدارة الطرق والأرصفة", "Roads and Sidewalks Department"),
+         "lighting": ("إدارة الإنارة والكهرباء", "Lighting and Electricity Department"),
+         "waste": ("إدارة النظافة والنفايات", "Waste and Cleanliness Department"),
+         "water": ("إدارة المياه والصرف", "Water and Drainage Department"),
+         "pests": ("إدارة الصحة العامة ومكافحة الآفات", "Public Health and Pest Control Department"),
+         "building": ("إدارة الرقابة على البناء", "Building Control Department"),
+         "other": ("خدمة العملاء", "Customer Service")}
 EN_KW = {"roads": ["pothole", "road", "sidewalk", "asphalt", "traffic light"],
          "lighting": ["street light", "streetlight", "light pole", "lamp", "cable", "wire", "electric"],
          "waste": ["trash", "garbage", "waste", "bin", "dumpster"],
@@ -167,7 +174,8 @@ def open_report(category, urgency, description, location, contact=""):
         c.execute("INSERT INTO reports VALUES(?,?,?,?,?,?,?,?)",
                   (ref, category, urgency, description, location, contact, "تم الاستلام", now))
         c.execute("INSERT INTO updates VALUES(?,?,?)", (ref, now, "تم استلام البلاغ"))
-    return {"ref": ref, "status": "تم الاستلام"}
+    d = DEPTS.get(category, DEPTS["other"])
+    return {"ref": ref, "status": "تم الاستلام", "department_ar": d[0], "department_en": d[1]}
 
 def track_report(ref):
     ref = ref.strip().upper()
@@ -176,7 +184,8 @@ def track_report(ref):
         if not r:
             return {"error": "لا يوجد بلاغ بهذا الرقم"}
         ups = [dict(u) for u in c.execute("SELECT ts, note FROM updates WHERE ref=? ORDER BY ts", (ref,))]
-    return {**dict(r), "updates": ups}
+    d = DEPTS.get(r["category"], DEPTS["other"])
+    return {**dict(r), "updates": ups, "department_ar": d[0], "department_en": d[1]}
 
 def search_knowledge(query):
     ql = query.lower()
@@ -218,7 +227,8 @@ MODEL = os.environ.get("MODEL", "claude-sonnet-5-5")
 
 SYSTEM = """أنت «وكيل خدمات بلدية مسقط». تساعد المواطنين والمقيمين على اتخاذ القرار وإنجاز المعاملات بسهولة.
 القواعد:
-- تحدّث بالعربية بإيجاز ولطف، وبالإنجليزية إن كتب المستخدم بها.
+- تحدّث بإيجاز ولطف، وبلغة آخر رسالة كتبها المستخدم (العربية أو الإنجليزية) أيًّا كانت لغة الصفحة.
+- عند فتح بلاغ اذكر الرقم المرجعي والجهة المسؤولة (department) التي تعيدها الأداة.
 - إن ذكر المستخدم مشكلة ميدانية: استدعِ classify_issue أولًا. إن كان فيها خطر على السلامة (كهرباء مكشوفة، حريق، غاز...) فابدأ ردّك بطلب الاتصال بالرقم 9999.
 - اسأل عن الخانة الناقصة فقط (غالبًا الموقع)، سؤالًا واحدًا في كل مرة، ثم استدعِ open_report وأعطِ الرقم المرجعي.
 - للمتابعة استخدم track_report. للاستفسارات استخدم search_knowledge. للرسوم استخدم calc_fee.
@@ -245,7 +255,7 @@ def agent_chat(history, lang="ar", max_steps=8):
     client = get_client()
     msgs = [dict(m) for m in history]
     for _ in range(max_steps):
-        r = client.messages.create(model=MODEL, max_tokens=1000, system=SYSTEM + ("\n\nThe user interface is English: always respond in English." if lang == "en" else ""), tools=TOOLS, messages=msgs)
+        r = client.messages.create(model=MODEL, max_tokens=1000, system=SYSTEM + ("\n\nInterface language: English. Reply in the language of the user's latest message; if unclear, reply in English." if lang == "en" else "\n\nInterface language: Arabic. Reply in the language of the user's latest message; if unclear, reply in Arabic."), tools=TOOLS, messages=msgs)
         if r.stop_reason != "tool_use":
             return "".join(b.text for b in r.content if b.type == "text")
         msgs.append({"role": "assistant", "content": r.content})
@@ -307,11 +317,11 @@ async function send(){const t=$('q').value.trim();if(!t)return;$('q').value='';a
 $('send').onclick=send;$('q').onkeydown=e=>{if(e.key==='Enter')send()};
 $('fs').onclick=async()=>{const r=await post('/api/report',{description:$('fd').value,location:$('fl').value,contact:$('fc').value});
  const o=$('fo');o.hidden=false;o.innerHTML='';const p=document.createElement('div');
- p.textContent=r.error?r.error:(r.safety_risk?'⚠ ':'')+'تم فتح البلاغ. الرقم المرجعي: '+r.ref+' — التصنيف: '+r.category_name;
+ p.textContent=r.error?r.error:(r.safety_risk?'⚠ ':'')+'تم فتح البلاغ. الرقم المرجعي: '+r.ref+' — التصنيف: '+r.category_name+' — الجهة: '+r.department;
  if(r.safety_risk){const w=document.createElement('div');w.className='warn';w.textContent='يوجد خطر على السلامة: اتصل بالرقم 9999 أولًا.';o.append(w)}o.append(p)};
 $('fb').onclick=async()=>{const r=await post('/api/fee',{service:$('fsv').value,area_m2:+$('fa').value});$('fr').hidden=false;$('fr').textContent=r.error||r.service+': '+r.fee_omr+' ر.ع (رسوم تجريبية)'};
 $('tb').onclick=async()=>{const r=await post('/api/track',{ref:$('tr').value});$('to').hidden=false;
- $('to').textContent=r.error||'الحالة: '+r.status+'\nالموقع: '+r.location+'\n\n'+r.updates.map(u=>u.ts+' — '+u.note).join('\n')};
+ $('to').textContent=r.error||'الحالة: '+r.status+'\nالجهة: '+r.department+'\nالموقع: '+r.location+'\n\n'+r.updates.map(u=>u.ts+' — '+u.note).join('\n')};
 
 let rt;async function loadRegs(){const r=await post('/api/regs',{query:$('rq').value}),box=$('rl');box.textContent='';
  if(!r.results.length){box.textContent=LANG==='en'?'No matching regulations.':'لا توجد نتائج مطابقة.';return}
@@ -373,11 +383,11 @@ async function send(){const t=$('q').value.trim();if(!t)return;$('q').value='';a
 $('send').onclick=send;$('q').onkeydown=e=>{if(e.key==='Enter')send()};
 $('fs').onclick=async()=>{const r=await post('/api/report',{description:$('fd').value,location:$('fl').value,contact:$('fc').value});
  const o=$('fo');o.hidden=false;o.innerHTML='';const p=document.createElement('div');
- p.textContent=r.error?r.error:(r.safety_risk?'⚠ ':'')+'Report opened. Reference number: '+r.ref+' — Category: '+r.category_name;
+ p.textContent=r.error?r.error:(r.safety_risk?'⚠ ':'')+'Report opened. Reference number: '+r.ref+' — Category: '+r.category_name+' — Department: '+r.department;
  if(r.safety_risk){const w=document.createElement('div');w.className='warn';w.textContent='Safety risk: call 9999 first.';o.append(w)}o.append(p)};
 $('fb').onclick=async()=>{const r=await post('/api/fee',{service:$('fsv').value,area_m2:+$('fa').value});$('fr').hidden=false;$('fr').textContent=r.error||r.service+': '+r.fee_omr+' OMR (sample fee)'};
 $('tb').onclick=async()=>{const r=await post('/api/track',{ref:$('tr').value});$('to').hidden=false;
- $('to').textContent=r.error||'Status: '+r.status+'\nLocation: '+r.location+'\n\n'+r.updates.map(u=>u.ts+' — '+u.note).join('\n')};
+ $('to').textContent=r.error||'Status: '+r.status+'\nDepartment: '+r.department+'\nLocation: '+r.location+'\n\n'+r.updates.map(u=>u.ts+' — '+u.note).join('\n')};
 
 let rt;async function loadRegs(){const r=await post('/api/regs',{query:$('rq').value}),box=$('rl');box.textContent='';
  if(!r.results.length){box.textContent=LANG==='en'?'No matching regulations.':'لا توجد نتائج مطابقة.';return}
@@ -444,7 +454,8 @@ def report():
     res = open_report(c["category"], c["urgency"], j.get("description", ""), j.get("location", ""), j.get("contact", ""))
     if "error" in res:
         res["error"] = T(lang, res["error"], "Location is required")
-    return jsonify(**res, safety_risk=c["safety_risk"], category_name=c["category_name"])
+    return jsonify(**res, safety_risk=c["safety_risk"], category_name=c["category_name"],
+                   department=T(lang, res.get("department_ar", ""), res.get("department_en", "")))
 
 @app.post("/api/fee")
 def fee():
@@ -469,6 +480,8 @@ def track():
         else:
             r["status"] = STATUS_EN.get(r["status"], r["status"])
             r["updates"] = [{"ts": u["ts"], "note": STATUS_EN.get(u["note"], u["note"])} for u in r["updates"]]
+    if "error" not in r:
+        r["department"] = T(lang, r["department_ar"], r["department_en"])
     return jsonify(r)
 
 @app.post("/api/regs")
